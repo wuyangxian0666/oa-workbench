@@ -1,0 +1,20 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+body{margin:0;font-family:Arial,"Microsoft YaHei",sans-serif;background:#fffaf7;color:#544a47}
+.box{border:1.5px dashed #e8b8aa;border-radius:14px;padding:14px;text-align:center;background:#fffdfb;cursor:pointer}
+.small{font-size:12px;color:#8d7d78;margin-top:6px}
+.preview{max-width:100%;max-height:180px;margin-top:10px;border-radius:10px;display:none}
+</style></head><body>
+<div class="box" id="box" tabindex="0">📋 点击这里后按 Ctrl+V 粘贴截图<div class="small">截图会先预览，再由工作台保存到对应任务文件夹</div><img id="preview" class="preview"></div>
+<script>
+function send(type, extra={}){window.parent.postMessage({isStreamlitMessage:true,type,...extra},"*")}
+send("streamlit:componentReady",{apiVersion:1}); send("streamlit:setFrameHeight",{height:95});
+window.addEventListener("message",e=>{if(e.data?.type==="streamlit:render"){send("streamlit:setFrameHeight",{height:95})}});
+const box=document.getElementById('box'), preview=document.getElementById('preview');
+box.addEventListener('click',()=>box.focus());
+box.addEventListener('paste',e=>{
+ const items=[...(e.clipboardData?.items||[])]; const image=items.find(i=>i.type.startsWith('image/'));
+ if(!image){return;} const file=image.getAsFile(); const reader=new FileReader();
+ reader.onload=()=>{preview.src=reader.result;preview.style.display='block';send('streamlit:setFrameHeight',{height:285});send('streamlit:setComponentValue',{value:{name:file.name||'剪贴板截图.png',type:file.type,data_url:reader.result}})};
+ reader.readAsDataURL(file); e.preventDefault();
+});
+</script></body></html>
