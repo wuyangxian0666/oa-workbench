@@ -211,6 +211,29 @@ def init_database() -> None:
             )
             """
         )
+        _ensure_columns(
+            connection,
+            "todos",
+            {
+                "start_date": "TEXT",
+                "end_date": "TEXT",
+                "start_time": "TEXT",
+                "end_time": "TEXT",
+                "linked_task_id": "INTEGER",
+            },
+        )
+        connection.execute(
+            "UPDATE todos SET start_date=todo_date WHERE start_date IS NULL OR start_date=''"
+        )
+        connection.execute(
+            "UPDATE todos SET end_date=COALESCE(NULLIF(start_date,''), todo_date) WHERE end_date IS NULL OR end_date=''"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_todos_date_range ON todos(start_date, end_date)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_todos_linked_task ON todos(linked_task_id)"
+        )
 
         connection.execute(
             """
@@ -685,11 +708,34 @@ def delete_record(record_id: int) -> None:
 
 # ---------------------------- 待办 ----------------------------
 
-def create_todo(title: str, todo_date: str, priority: str = "普通", notes: str = "") -> int:
+def create_todo(
+    title: str,
+    todo_date: str,
+    priority: str = "普通",
+    notes: str = "",
+    *,
+    end_date: str | None = None,
+    start_time: str = "",
+    end_time: str = "",
+    linked_task_id: int | None = None,
+) -> int:
+    start_date = todo_date
+    end_date = end_date or start_date
+    if end_date < start_date:
+        raise ValueError("结束日期不能早于开始日期")
     with get_connection() as connection:
         cursor = connection.execute(
-            "INSERT INTO todos(title, todo_date, priority, notes) VALUES (?, ?, ?, ?)",
-            (title.strip(), todo_date, priority, notes.strip()),
+            """
+            INSERT INTO todos(
+                title, todo_date, start_date, end_date, start_time, end_time,
+                linked_task_id, priority, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                title.strip(), start_date, start_date, end_date,
+                start_time.strip(), end_time.strip(), linked_task_id,
+                priority, notes.strip(),
+            ),
         )
         connection.commit()
         return int(cursor.lastrowid)
@@ -700,23 +746,34 @@ def fetch_todos(start_date: str | None = None, end_date: str | None = None, incl
     params: list[object] = []
     if not include_deleted:
         where.append("deleted=0")
+    # 区间相交即返回，保证跨日期待办在每个相关日期都能展示。
     if start_date:
-        where.append("todo_date>=?")
+        where.append("COALESCE(NULLIF(end_date,''), todo_date)>=?")
         params.append(start_date)
     if end_date:
-        where.append("todo_date<=?")
+        where.append("COALESCE(NULLIF(start_date,''), todo_date)<=?")
         params.append(end_date)
     with get_connection() as connection:
         return pd.read_sql_query(
-            f"SELECT * FROM todos WHERE {' AND '.join(where)} ORDER BY todo_date ASC, completed ASC, id ASC",
+            f"""
+            SELECT * FROM todos
+            WHERE {' AND '.join(where)}
+            ORDER BY COALESCE(NULLIF(start_date,''), todo_date) ASC,
+                     COALESCE(start_time, '') ASC, completed ASC, id ASC
+            """,
             connection,
             params=params,
         )
 
 
 def update_todo(todo_id: int, **fields: object) -> None:
-    allowed = {"title", "todo_date", "priority", "notes", "completed"}
+    allowed = {
+        "title", "todo_date", "start_date", "end_date", "start_time",
+        "end_time", "linked_task_id", "priority", "notes", "completed",
+    }
     payload = {k: v for k, v in fields.items() if k in allowed}
+    if "start_date" in payload:
+        payload["todo_date"] = payload["start_date"]
     if "completed" in payload:
         completed = 1 if bool(payload["completed"]) else 0
         payload["completed"] = completed

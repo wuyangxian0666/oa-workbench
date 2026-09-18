@@ -1,4 +1,4 @@
-r"""采购执行工作台 V2.7.1（本地 Streamlit + SQLite）。
+r"""采购执行工作台 V2.8（本地 Streamlit + SQLite）。
 
 运行：
     .venv\Scripts\python.exe -m streamlit run app.py
@@ -72,7 +72,7 @@ NAV_ITEMS = [
     "🏠 工作台首页",
     "📝 OA填写生成",
     "✅ 采购任务",
-    "📅 每日待办",
+    "📅 待办日历",
     "👤 AI台账C端",
     "📒 采购台账",
     "📈 数据看板",
@@ -86,6 +86,8 @@ def render_sidebar_nav() -> str:
 
     if "sidebar_page" not in st.session_state:
         st.session_state["sidebar_page"] = "📝 OA填写生成"
+    elif st.session_state["sidebar_page"] == "📅 每日待办":
+        st.session_state["sidebar_page"] = "📅 待办日历"
 
     st.sidebar.markdown("## 采购工作台")
 
@@ -160,7 +162,7 @@ def render_sidebar_nav() -> str:
         """
         <div class="sidebar-footer">
             本地 Streamlit + SQLite<br>
-            V2.7.1
+            V2.8
         </div>
         """,
         unsafe_allow_html=True,
@@ -1514,7 +1516,7 @@ def page_tasks() -> None:
 
 
 # --------------------------- 每日待办 ---------------------------
-def page_todos() -> None:
+def _page_todos_v271() -> None:
     st.title("每日待办")
     st.caption("按周安排工作，把今天真正要做的事情留在页面上。")
 
@@ -2218,6 +2220,209 @@ def page_todos() -> None:
 
                     
 # --------------------------- AI台账C端 ---------------------------
+def page_todos() -> None:
+    """V2.8 待办：月历 -> 周 -> 日，支持时间段、跨日期和采购任务关联。"""
+    st.title("待办日历")
+    st.caption("先看月度安排，再进入某一周或某一天；跨日期事项会在相关日期每天显示。")
+
+    if "todo_anchor_date" not in st.session_state:
+        st.session_state["todo_anchor_date"] = date.today()
+    if "todo_selected_date" not in st.session_state:
+        st.session_state["todo_selected_date"] = date.today().isoformat()
+
+    anchor = st.session_state["todo_anchor_date"]
+    if isinstance(anchor, pd.Timestamp):
+        anchor = anchor.date()
+    selected_iso = str(st.session_state["todo_selected_date"])
+    selected_date = pd.to_datetime(selected_iso).date()
+
+    def active_on(row: pd.Series, day_iso: str) -> bool:
+        start_value = str(row.get("start_date") or row.get("todo_date") or "")[:10]
+        end_value = str(row.get("end_date") or start_value)[:10]
+        return bool(start_value and start_value <= day_iso <= (end_value or start_value))
+
+    def task_options() -> tuple[list[str], dict[str, int | None]]:
+        frame = fetch_tasks()
+        labels = ["不关联采购任务"]
+        mapping: dict[str, int | None] = {labels[0]: None}
+        if not frame.empty:
+            for _, task_row in frame.sort_values(["task_date", "id"], ascending=[False, False]).iterrows():
+                label = f"{task_row.get('task_no') or '未编号'}｜{task_row.get('product_name') or '待补充产品'}｜{task_row.get('applicant') or '待补充使用人'}"
+                labels.append(label)
+                mapping[label] = int(task_row["id"])
+        return labels, mapping
+
+    labels, task_map = task_options()
+    task_label_by_id = {value: key for key, value in task_map.items() if value is not None}
+
+    nav1, nav2, nav3, nav4 = st.columns([1, 1, 1, 4])
+    if nav1.button("← 上月", width="stretch"):
+        first = anchor.replace(day=1)
+        st.session_state["todo_anchor_date"] = (first - timedelta(days=1)).replace(day=1)
+        st.rerun()
+    if nav2.button("今天", width="stretch"):
+        st.session_state["todo_anchor_date"] = date.today()
+        st.session_state["todo_selected_date"] = date.today().isoformat()
+        st.rerun()
+    if nav3.button("下月 →", width="stretch"):
+        first = anchor.replace(day=1)
+        next_month = (first + timedelta(days=32)).replace(day=1)
+        st.session_state["todo_anchor_date"] = next_month
+        st.rerun()
+    picked = nav4.date_input("跳转日期", value=anchor, label_visibility="collapsed")
+    if picked != anchor:
+        st.session_state["todo_anchor_date"] = picked
+        st.session_state["todo_selected_date"] = picked.isoformat()
+        st.rerun()
+
+    month_first = anchor.replace(day=1)
+    month_last = (month_first + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+    grid_start = month_first - timedelta(days=month_first.weekday())
+    grid_end = month_last + timedelta(days=6 - month_last.weekday())
+    todos = fetch_todos(grid_start.isoformat(), grid_end.isoformat())
+
+    st.markdown(f"### {anchor.year}年{anchor.month}月")
+    st.caption("月历中数字为当天未完成待办数量；点击日期进入当天详情。")
+    header_cols = st.columns(7)
+    for col, name in zip(header_cols, ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]):
+        col.markdown(f"**{name}**")
+
+    cursor = grid_start
+    while cursor <= grid_end:
+        week_cols = st.columns(7)
+        for col in week_cols:
+            day_iso = cursor.isoformat()
+            if todos.empty:
+                count = 0
+            else:
+                rows = todos[todos.apply(lambda row: active_on(row, day_iso), axis=1)]
+                count = int((rows["completed"].fillna(0).astype(int) == 0).sum()) if not rows.empty else 0
+            outside = cursor.month != anchor.month
+            label = f"{cursor.day}" + (f"\n{count}项" if count else "")
+            if cursor == date.today():
+                label = "今天 " + label
+            if col.button(label, key=f"month_day_{day_iso}", width="stretch", disabled=outside):
+                st.session_state["todo_selected_date"] = day_iso
+                st.session_state["todo_anchor_date"] = cursor
+                st.rerun()
+            cursor += timedelta(days=1)
+
+    week_start, week_end = week_bounds(selected_date)
+    week_todos = fetch_todos(week_start.isoformat(), week_end.isoformat())
+    st.divider()
+    st.markdown(f"### 本周｜{week_start.strftime('%m.%d')}—{week_end.strftime('%m.%d')}")
+    week_cols = st.columns(7)
+    weekdays = ["一", "二", "三", "四", "五", "六", "日"]
+    for index, col in enumerate(week_cols):
+        current = week_start + timedelta(days=index)
+        current_iso = current.isoformat()
+        count = 0 if week_todos.empty else int(sum(
+            active_on(row, current_iso) and int(row.get("completed") or 0) == 0
+            for _, row in week_todos.iterrows()
+        ))
+        if col.button(
+            f"{current.strftime('%m/%d')}\n周{weekdays[index]}" + (f"\n{count}项" if count else ""),
+            key=f"week_day_{current_iso}",
+            type="primary" if current_iso == selected_iso else "secondary",
+            width="stretch",
+        ):
+            st.session_state["todo_selected_date"] = current_iso
+            st.session_state["todo_anchor_date"] = current
+            st.rerun()
+
+    selected_rows = fetch_todos(selected_iso, selected_iso)
+    if not selected_rows.empty:
+        selected_rows = selected_rows[selected_rows.apply(lambda row: active_on(row, selected_iso), axis=1)]
+
+    st.markdown(f"### {selected_date.month:02d}月{selected_date.day:02d}日 待办")
+    with st.popover("＋ 新增待办", width="stretch"):
+        title = st.text_input("待办事项", placeholder="例如：上传付款凭证", key=f"v28_new_title_{selected_iso}")
+        d1, d2 = st.columns(2)
+        start_day = d1.date_input("开始日期", value=selected_date, key=f"v28_start_{selected_iso}")
+        end_day = d2.date_input("结束日期", value=selected_date, key=f"v28_end_{selected_iso}")
+        use_time = st.checkbox("设置时间段", key=f"v28_use_time_{selected_iso}")
+        start_time_text = end_time_text = ""
+        if use_time:
+            t1, t2 = st.columns(2)
+            start_time_text = t1.time_input("开始时间", value=datetime.strptime("09:00", "%H:%M").time(), key=f"v28_st_{selected_iso}").strftime("%H:%M")
+            end_time_text = t2.time_input("结束时间", value=datetime.strptime("11:00", "%H:%M").time(), key=f"v28_et_{selected_iso}").strftime("%H:%M")
+        priority = st.selectbox("优先级", TODO_PRIORITY_OPTIONS, key=f"v28_priority_{selected_iso}")
+        linked_label = st.selectbox("关联采购任务", labels, key=f"v28_task_{selected_iso}")
+        notes = st.text_area("备注", placeholder="选填", key=f"v28_notes_{selected_iso}")
+        if st.button("保存待办", type="primary", width="stretch", key=f"v28_save_{selected_iso}"):
+            if not title.strip():
+                st.warning("请输入待办事项。")
+            elif end_day < start_day:
+                st.warning("结束日期不能早于开始日期。")
+            elif use_time and end_time_text <= start_time_text:
+                st.warning("结束时间必须晚于开始时间。")
+            else:
+                create_todo(
+                    title.strip(), start_day.isoformat(), priority, notes.strip(),
+                    end_date=end_day.isoformat(), start_time=start_time_text,
+                    end_time=end_time_text, linked_task_id=task_map[linked_label],
+                )
+                st.success("待办已保存。")
+                st.rerun()
+
+    if selected_rows.empty:
+        st.info("这一天还没有待办。")
+    else:
+        selected_rows = selected_rows.sort_values(["completed", "start_time", "id"], na_position="last")
+        for _, row in selected_rows.iterrows():
+            todo_id = int(row["id"])
+            completed = bool(int(row.get("completed") or 0))
+            start_value = str(row.get("start_date") or row.get("todo_date") or selected_iso)[:10]
+            end_value = str(row.get("end_date") or start_value)[:10]
+            time_text = ""
+            if str(row.get("start_time") or ""):
+                time_text = f"{row.get('start_time')}–{row.get('end_time') or '待定'} · "
+            range_text = f"{start_value}—{end_value} · " if start_value != end_value else ""
+            linked_id = row.get("linked_task_id")
+            try:
+                linked_id = int(linked_id) if not pd.isna(linked_id) else None
+            except (TypeError, ValueError):
+                linked_id = None
+            linked_text = task_label_by_id.get(linked_id, "")
+
+            with st.container(border=True):
+                c1, c2, c3 = st.columns([7, 1, 1])
+                checked = c1.checkbox(str(row["title"]), value=completed, key=f"v28_done_{todo_id}")
+                if checked != completed:
+                    update_todo(todo_id, completed=checked)
+                    st.rerun()
+                meta = f"{time_text}{range_text}{row.get('priority') or '普通'}"
+                if linked_text:
+                    meta += f" · 关联：{linked_text}"
+                c1.caption(meta)
+                if str(row.get("notes") or "").strip():
+                    c1.write(str(row.get("notes")))
+                with c2.popover("编辑", width="stretch"):
+                    edit_title = st.text_input("事项", value=str(row["title"]), key=f"v28_edit_title_{todo_id}")
+                    edit_start = st.date_input("开始日期", value=pd.to_datetime(start_value).date(), key=f"v28_edit_start_{todo_id}")
+                    edit_end = st.date_input("结束日期", value=pd.to_datetime(end_value).date(), key=f"v28_edit_end_{todo_id}")
+                    edit_start_time = st.text_input("开始时间", value=str(row.get("start_time") or ""), placeholder="09:00", key=f"v28_edit_st_{todo_id}")
+                    edit_end_time = st.text_input("结束时间", value=str(row.get("end_time") or ""), placeholder="11:00", key=f"v28_edit_et_{todo_id}")
+                    edit_priority = st.selectbox("优先级", TODO_PRIORITY_OPTIONS, index=TODO_PRIORITY_OPTIONS.index(str(row.get("priority") or "普通")) if str(row.get("priority") or "普通") in TODO_PRIORITY_OPTIONS else 0, key=f"v28_edit_pri_{todo_id}")
+                    current_link = task_label_by_id.get(linked_id, labels[0])
+                    edit_link = st.selectbox("关联采购任务", labels, index=labels.index(current_link) if current_link in labels else 0, key=f"v28_edit_task_{todo_id}")
+                    edit_notes = st.text_area("备注", value=str(row.get("notes") or ""), key=f"v28_edit_notes_{todo_id}")
+                    if st.button("保存修改", type="primary", width="stretch", key=f"v28_edit_save_{todo_id}"):
+                        if not edit_title.strip() or edit_end < edit_start:
+                            st.warning("请检查事项名称和日期范围。")
+                        else:
+                            update_todo(
+                                todo_id, title=edit_title.strip(), start_date=edit_start.isoformat(),
+                                end_date=edit_end.isoformat(), start_time=edit_start_time.strip(),
+                                end_time=edit_end_time.strip(), priority=edit_priority,
+                                linked_task_id=task_map[edit_link], notes=edit_notes.strip(),
+                            )
+                            st.rerun()
+                if c3.button("删除", key=f"v28_delete_{todo_id}", width="stretch"):
+                    delete_todo(todo_id)
+                    st.rerun()
+
+
 def page_ai_c() -> None:
     st.title("AI台账C端")
     st.caption("币种、单价、总价以【采购任务 → 实际采购明细】为最终来源；请在采购任务中修改实际金额。")
@@ -2548,7 +2753,7 @@ elif page == "📝 OA填写生成":
 elif page == "✅ 采购任务":
     page_tasks()
 
-elif page == "📅 每日待办":
+elif page == "📅 待办日历":
     page_todos()
 
 elif page == "👤 AI台账C端":
