@@ -220,6 +220,7 @@ def init_database() -> None:
                 "start_time": "TEXT",
                 "end_time": "TEXT",
                 "linked_task_id": "INTEGER",
+                "status": "TEXT NOT NULL DEFAULT '待处理'",
             },
         )
         connection.execute(
@@ -227,6 +228,18 @@ def init_database() -> None:
         )
         connection.execute(
             "UPDATE todos SET end_date=COALESCE(NULLIF(start_date,''), todo_date) WHERE end_date IS NULL OR end_date=''"
+        )
+        connection.execute(
+            """
+            UPDATE todos
+            SET status=CASE WHEN completed=1 THEN '已完成' ELSE '待处理' END
+            WHERE status IS NULL OR status=''
+            """
+        )
+        # SQLite 新增带默认值的 status 后，旧的已完成记录会先得到“待处理”；
+        # 这里以旧 completed 字段为准完成一次兼容回填。
+        connection.execute(
+            "UPDATE todos SET status='已完成' WHERE completed=1 AND status<>'已完成'"
         )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_todos_date_range ON todos(start_date, end_date)"
@@ -718,6 +731,7 @@ def create_todo(
     start_time: str = "",
     end_time: str = "",
     linked_task_id: int | None = None,
+    status: str = "待处理",
 ) -> int:
     start_date = todo_date
     end_date = end_date or start_date
@@ -728,13 +742,15 @@ def create_todo(
             """
             INSERT INTO todos(
                 title, todo_date, start_date, end_date, start_time, end_time,
-                linked_task_id, priority, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                linked_task_id, status, priority, notes, completed, completed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 title.strip(), start_date, start_date, end_date,
                 start_time.strip(), end_time.strip(), linked_task_id,
-                priority, notes.strip(),
+                status, priority, notes.strip(),
+                1 if status == "已完成" else 0,
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S") if status == "已完成" else None,
             ),
         )
         connection.commit()
@@ -769,13 +785,18 @@ def fetch_todos(start_date: str | None = None, end_date: str | None = None, incl
 def update_todo(todo_id: int, **fields: object) -> None:
     allowed = {
         "title", "todo_date", "start_date", "end_date", "start_time",
-        "end_time", "linked_task_id", "priority", "notes", "completed",
+        "end_time", "linked_task_id", "status", "priority", "notes", "completed",
     }
     payload = {k: v for k, v in fields.items() if k in allowed}
     if "start_date" in payload:
         payload["todo_date"] = payload["start_date"]
     if "completed" in payload:
         completed = 1 if bool(payload["completed"]) else 0
+        payload["completed"] = completed
+        payload["completed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S") if completed else None
+        payload["status"] = "已完成" if completed else "待处理"
+    elif "status" in payload:
+        completed = 1 if str(payload["status"]) == "已完成" else 0
         payload["completed"] = completed
         payload["completed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S") if completed else None
     if not payload:

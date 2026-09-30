@@ -24,6 +24,7 @@ TASK_STATUS_OPTIONS = [
 ]
 
 TODO_PRIORITY_OPTIONS = ["普通", "重要", "紧急"]
+TODO_STATUS_OPTIONS = ["待处理", "进行中", "已完成", "异常"]
 
 CURRENCY_OPTIONS = ["待补充", "人民币", "美元"]
 

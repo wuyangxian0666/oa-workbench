@@ -19,7 +19,7 @@ from src.clipboard_component import clipboard_image
 from src.constants import (
     AI_C_COLUMNS, COMPANY_ACCOUNT_OPTIONS, CURRENCY_OPTIONS, FORM_DEFAULTS, LEDGER_COLUMNS,
     ORDER_STATUS_OPTIONS, PURCHASE_TYPE_OPTIONS, TASK_STATUS_OPTIONS,
-    TODO_PRIORITY_OPTIONS, YES_NO_PENDING_OPTIONS,
+    TODO_PRIORITY_OPTIONS, TODO_STATUS_OPTIONS, YES_NO_PENDING_OPTIONS,
 )
 from src.database import (
     DB_PATH, add_task_file, create_procurement_task, create_todo, delete_ai_c_row,
@@ -387,7 +387,12 @@ def page_home() -> None:
     today = today_text()
     today_records = records[records.get("record_date", "").astype(str) == today] if not records.empty else records
     today_tasks = tasks[tasks["task_date"].astype(str) == today] if not tasks.empty else tasks
-    today_todos = todos[todos["todo_date"].astype(str) == today] if not todos.empty else todos
+    if todos.empty:
+        today_todos = todos
+    else:
+        todo_starts = todos.get("start_date", todos["todo_date"]).fillna(todos["todo_date"]).astype(str).str[:10]
+        todo_ends = todos.get("end_date", todo_starts).fillna(todo_starts).astype(str).str[:10]
+        today_todos = todos[(todo_starts <= today) & (todo_ends >= today)]
     amount = pd.to_numeric(today_records.get("total_price_rmb", pd.Series(dtype=float)), errors="coerce").fillna(0).sum() if not today_records.empty else 0
 
     c1,c2,c3,c4 = st.columns(4)
@@ -2220,7 +2225,7 @@ def _page_todos_v271() -> None:
 
                     
 # --------------------------- AI台账C端 ---------------------------
-def page_todos() -> None:
+def _page_todos_v28_initial() -> None:
     """V2.8 待办：月历 -> 周 -> 日，支持时间段、跨日期和采购任务关联。"""
     st.title("待办日历")
     st.caption("先看月度安排，再进入某一周或某一天；跨日期事项会在相关日期每天显示。")
@@ -2421,6 +2426,351 @@ def page_todos() -> None:
                 if c3.button("删除", key=f"v28_delete_{todo_id}", width="stretch"):
                     delete_todo(todo_id)
                     st.rerun()
+
+
+@st.fragment
+def page_todos() -> None:
+    """V2.8 月视图待办日历。"""
+    st.markdown(
+        """
+        <style>
+        .todo-head {display:flex;align-items:flex-end;justify-content:space-between;margin:0 0 12px}
+        .todo-head h1 {font-size:30px;margin:0}.todo-head p{margin:4px 0 0;color:#8c817c;font-size:14px}
+        .cal-weekday{text-align:center;color:#8f8681;font-size:13px;font-weight:650;padding:7px 0}
+        div[class*="st-key-calday_"] button{height:92px!important;min-height:92px!important;width:100%!important;box-sizing:border-box!important;
+          padding:8px 9px!important;border:0!important;border-top:1px solid #eee7e3!important;border-radius:6px!important;
+          background:#fff!important;color:#463f3c!important;align-items:flex-start!important;justify-content:flex-start!important;
+          box-shadow:none!important;overflow:hidden!important;transition:.12s ease!important}
+        div[class*="st-key-calday_"] button:hover{background:#fff7f3!important;box-shadow:0 2px 10px rgba(83,60,49,.06)!important}
+        div[class*="st-key-calday_"] button p{white-space:pre-line!important;text-align:left!important;font-size:11.5px!important;
+          line-height:1.45!important;margin:0!important;color:inherit!important}
+        .todo-summary{font-size:14px;color:#7e726d;margin:-5px 0 18px}.todo-section{font-size:16px;font-weight:700;margin:20px 0 8px}
+        .todo-meta{font-size:12px;color:#8d827c}.status-pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:650}
+        .status-pending{background:#e8f2ff;color:#3978b8}.status-doing{background:#fff0da;color:#b66b20}
+        .status-done{background:#e6f5eb;color:#3d8559}.status-error{background:#fde9e8;color:#b34e49}
+        .overdue-note{background:#fff0ef;color:#aa4d48;border-radius:10px;padding:8px 11px;font-size:13px;margin:8px 0}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    today = date.today()
+    cutoff = today - timedelta(days=90)
+    if "todo_anchor_date" not in st.session_state:
+        st.session_state["todo_anchor_date"] = today
+    if "todo_selected_date" not in st.session_state:
+        st.session_state["todo_selected_date"] = today.isoformat()
+    if "todo_load_history" not in st.session_state:
+        st.session_state["todo_load_history"] = False
+
+    def rerun_calendar() -> None:
+        """日历交互只重跑当前片段；测试环境不支持时回退为普通重跑。"""
+        try:
+            st.rerun(scope="fragment")
+        except Exception:
+            st.rerun()
+
+    anchor = st.session_state["todo_anchor_date"]
+    if isinstance(anchor, pd.Timestamp):
+        anchor = anchor.date()
+    selected_date = pd.to_datetime(st.session_state["todo_selected_date"]).date()
+    selected_iso = selected_date.isoformat()
+
+    def active_on(row: pd.Series, day_iso: str) -> bool:
+        start_value = str(row.get("start_date") or row.get("todo_date") or "")[:10]
+        end_value = str(row.get("end_date") or start_value)[:10]
+        return bool(start_value and start_value <= day_iso <= (end_value or start_value))
+
+    def row_status(row: pd.Series) -> str:
+        status = str(row.get("status") or "").strip()
+        if status in TODO_STATUS_OPTIONS:
+            return status
+        return "已完成" if int(row.get("completed") or 0) else "待处理"
+
+    def validate_time(value: str) -> bool:
+        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+            return False
+        return True
+
+    recent_tasks = fetch_tasks(start_date=cutoff.isoformat())
+    task_labels = ["不关联采购任务"]
+    task_map: dict[str, int | None] = {task_labels[0]: None}
+    if not recent_tasks.empty:
+        for _, task_row in recent_tasks.sort_values(["task_date", "id"], ascending=[False, False]).iterrows():
+            label = f"{task_row.get('task_no') or '未编号'}｜{task_row.get('product_name') or '待补充产品'}｜{task_row.get('applicant') or '待补充使用人'}"
+            task_labels.append(label)
+            task_map[label] = int(task_row["id"])
+    task_label_by_id = {value: key for key, value in task_map.items() if value is not None}
+
+    st.markdown('<div class="todo-head"><div><h1>待办日历</h1><p>这个月什么时候忙，今天有什么事，一眼看清。</p></div></div>', unsafe_allow_html=True)
+    n1, n2, n3, spacer, add_col = st.columns([1, 1, 1, 4.7, 1.35])
+    if n1.button("← 上月", width="stretch"):
+        first = anchor.replace(day=1)
+        st.session_state["todo_anchor_date"] = (first - timedelta(days=1)).replace(day=1)
+        rerun_calendar()
+    if n2.button("今天", width="stretch"):
+        st.session_state["todo_anchor_date"] = today
+        st.session_state["todo_selected_date"] = today.isoformat()
+        rerun_calendar()
+    if n3.button("下月 →", width="stretch"):
+        st.session_state["todo_anchor_date"] = (anchor.replace(day=1) + timedelta(days=32)).replace(day=1)
+        rerun_calendar()
+
+    with add_col.popover("＋ 新增待办", width="stretch"):
+        st.markdown("#### 新增待办")
+        new_title = st.text_input("待办事项", placeholder="例如：制作内部验收单", key=f"cal_new_title_{selected_iso}")
+        nd1, nd2 = st.columns(2)
+        new_start = nd1.date_input("开始日期", value=selected_date, key=f"cal_new_start_{selected_iso}")
+        new_end = nd2.date_input("结束日期", value=selected_date, key=f"cal_new_end_{selected_iso}")
+        use_time = st.checkbox("设置时间段", key=f"cal_new_use_time_{selected_iso}")
+        new_start_time = new_end_time = ""
+        if use_time:
+            nt1, nt2 = st.columns(2)
+            new_start_time = nt1.text_input("开始时间", value="09:00", help="24小时制，格式 HH:mm", key=f"cal_new_st_{selected_iso}")
+            new_end_time = nt2.text_input("结束时间", value="10:00", help="24小时制，格式 HH:mm", key=f"cal_new_et_{selected_iso}")
+        nf1, nf2 = st.columns(2)
+        new_priority = nf1.selectbox("优先级", TODO_PRIORITY_OPTIONS, key=f"cal_new_priority_{selected_iso}")
+        new_status = nf2.selectbox("状态", TODO_STATUS_OPTIONS, key=f"cal_new_status_{selected_iso}")
+        linked_label = st.selectbox("关联采购任务", task_labels, key=f"cal_new_task_{selected_iso}")
+        new_notes = st.text_area("备注", placeholder="选填", height=80, key=f"cal_new_notes_{selected_iso}")
+        if st.button("保存待办", type="primary", width="stretch", key=f"cal_new_save_{selected_iso}"):
+            time_ok = not use_time or (validate_time(new_start_time) and validate_time(new_end_time) and new_end_time > new_start_time)
+            if not new_title.strip():
+                st.warning("请输入待办事项。")
+            elif new_end < new_start:
+                st.warning("结束日期不能早于开始日期。")
+            elif not time_ok:
+                st.warning("请输入有效的24小时制时间，例如 09:00–10:00，且结束时间要晚于开始时间。")
+            else:
+                create_todo(
+                    new_title.strip(), new_start.isoformat(), new_priority, new_notes.strip(),
+                    end_date=new_end.isoformat(), start_time=new_start_time if use_time else "",
+                    end_time=new_end_time if use_time else "", linked_task_id=task_map[linked_label],
+                    status=new_status,
+                )
+                rerun_calendar()
+
+    month_first = anchor.replace(day=1)
+    month_last = (month_first + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+    grid_start = month_first - timedelta(days=month_first.weekday())
+    grid_end = month_last + timedelta(days=6 - month_last.weekday())
+    history_locked = grid_end < cutoff and not st.session_state["todo_load_history"]
+    if history_locked:
+        month_todos = fetch_todos(cutoff.isoformat(), today.isoformat()).iloc[0:0]
+    else:
+        effective_start = grid_start if st.session_state["todo_load_history"] else max(grid_start, cutoff)
+        month_todos = fetch_todos(effective_start.isoformat(), grid_end.isoformat())
+
+    month_head_left, month_head_right = st.columns([5, 2])
+    month_head_left.markdown(f"### {anchor.year}年{anchor.month}月")
+    if history_locked:
+        if month_head_right.button("加载90天前历史", width="stretch"):
+            st.session_state["todo_load_history"] = True
+            rerun_calendar()
+    elif st.session_state["todo_load_history"] and month_last < cutoff:
+        month_head_right.caption("已加载历史待办")
+
+    weekday_cols = st.columns(7, gap="small")
+    for col, label in zip(weekday_cols, ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]):
+        col.markdown(f'<div class="cal-weekday">{label}</div>', unsafe_allow_html=True)
+
+    outside_days = []
+    cursor_for_style = grid_start
+    while cursor_for_style <= grid_end:
+        if cursor_for_style.month != anchor.month:
+            outside_days.append(cursor_for_style.isoformat())
+        cursor_for_style += timedelta(days=1)
+    dynamic_calendar_css = [
+        f'div[class*="st-key-calday_{value}"] button{{background:#faf9f8!important;color:#aaa19d!important}}'
+        for value in outside_days
+    ]
+    dynamic_calendar_css.append(
+        f'div[class*="st-key-calday_{today.isoformat()}"] button{{background:#fff1ec!important;font-weight:650!important}}'
+    )
+    dynamic_calendar_css.append(
+        f'div[class*="st-key-calday_{selected_iso}"] button{{background:#fff7f4!important;box-shadow:inset 0 0 0 1.5px #df927d!important}}'
+    )
+    st.markdown(f"<style>{''.join(dynamic_calendar_css)}</style>", unsafe_allow_html=True)
+
+    cursor = grid_start
+    while cursor <= grid_end:
+        row_cols = st.columns(7, gap="small")
+        for col in row_cols:
+            day_iso = cursor.isoformat()
+            if month_todos.empty:
+                day_rows = month_todos
+            else:
+                day_rows = month_todos[month_todos.apply(lambda item: active_on(item, day_iso), axis=1)]
+            pending_count = 0
+            done_count = 0
+            pin_title = ""
+            if not day_rows.empty:
+                statuses = day_rows.apply(row_status, axis=1)
+                done_count = int((statuses == "已完成").sum())
+                pending_count = int((statuses != "已完成").sum())
+                spanning = day_rows[
+                    day_rows.apply(
+                        lambda item: str(item.get("start_date") or item.get("todo_date") or "")[:10]
+                        != str(item.get("end_date") or item.get("start_date") or item.get("todo_date") or "")[:10],
+                        axis=1,
+                    )
+                ]
+                if not spanning.empty:
+                    pin_title = str(spanning.iloc[0].get("title") or "")
+            label_lines = [f"{cursor.day}" + ("　今天" if cursor == today else "")]
+            if pending_count:
+                label_lines.append(f"🔵 待处理 {pending_count}")
+            if done_count:
+                label_lines.append(f"🟢 已完成 {done_count}")
+            if pin_title:
+                short_pin = pin_title if len(pin_title) <= 12 else pin_title[:11] + "…"
+                label_lines.append(f"📌 {short_pin}")
+            if col.button("\n".join(label_lines), key=f"calday_{day_iso}", width="stretch"):
+                st.session_state["todo_selected_date"] = day_iso
+                rerun_calendar()
+            cursor += timedelta(days=1)
+
+    recent_todos = fetch_todos(cutoff.isoformat(), today.isoformat())
+    if not recent_todos.empty:
+        overdue_rows = recent_todos[
+            recent_todos.apply(
+                lambda item: str(item.get("end_date") or item.get("todo_date") or "")[:10] < today.isoformat()
+                and row_status(item) != "已完成",
+                axis=1,
+            )
+        ]
+    else:
+        overdue_rows = recent_todos
+    if not overdue_rows.empty:
+        with st.expander(f"⚠ 逾期待办 {len(overdue_rows)} 项", expanded=False):
+            for _, overdue_row in overdue_rows.sort_values(["end_date", "id"]).iterrows():
+                linked_value = overdue_row.get("linked_task_id")
+                try:
+                    linked_value = int(linked_value) if not pd.isna(linked_value) else None
+                except (TypeError, ValueError):
+                    linked_value = None
+                linked_note = task_label_by_id.get(linked_value, "")
+                line = f"{overdue_row.get('end_date') or overdue_row.get('todo_date')}　{overdue_row.get('title')}"
+                if linked_note:
+                    line += f"　·　{linked_note}"
+                st.markdown(f"- {line}")
+
+    if selected_date < cutoff and not st.session_state["todo_load_history"]:
+        selected_rows = fetch_todos(selected_iso, selected_iso).iloc[0:0]
+    else:
+        selected_rows = fetch_todos(selected_iso, selected_iso)
+        if not selected_rows.empty:
+            selected_rows = selected_rows[selected_rows.apply(lambda item: active_on(item, selected_iso), axis=1)]
+
+    weekday_cn = "一二三四五六日"[selected_date.weekday()]
+    st.markdown(f"## {selected_date.isoformat()} 周{weekday_cn}")
+    if selected_date < cutoff and not st.session_state["todo_load_history"]:
+        st.info("该日期超过最近90天范围，点击上方“加载90天前历史”后查看。")
+        return
+
+    if selected_rows.empty:
+        st.caption("今天还没有待办。")
+        return
+
+    statuses = selected_rows.apply(row_status, axis=1)
+    overdue_count = int(sum(
+        str(row.get("end_date") or row.get("todo_date") or "")[:10] < today.isoformat()
+        and row_status(row) != "已完成"
+        for _, row in selected_rows.iterrows()
+    ))
+    pending_total = int((statuses != "已完成").sum())
+    done_total = int((statuses == "已完成").sum())
+    st.markdown(f'<div class="todo-summary">待处理 {pending_total}　·　已完成 {done_total}</div>', unsafe_allow_html=True)
+    if overdue_count:
+        st.markdown(f'<div class="overdue-note">⚠ 有 {overdue_count} 项待办已逾期，请优先处理。</div>', unsafe_allow_html=True)
+
+    status_meta = {
+        "待处理": ("待处理", "status-pending"),
+        "进行中": ("进行中", "status-doing"),
+        "已完成": ("已完成", "status-done"),
+        "异常": ("异常", "status-error"),
+    }
+
+    def render_todo_row(row: pd.Series) -> None:
+        todo_id = int(row["id"])
+        status = row_status(row)
+        completed = status == "已完成"
+        start_value = str(row.get("start_date") or row.get("todo_date") or selected_iso)[:10]
+        end_value = str(row.get("end_date") or start_value)[:10]
+        start_time = str(row.get("start_time") or "")
+        end_time = str(row.get("end_time") or "")
+        linked_id = row.get("linked_task_id")
+        try:
+            linked_id = int(linked_id) if not pd.isna(linked_id) else None
+        except (TypeError, ValueError):
+            linked_id = None
+        linked_text = task_label_by_id.get(linked_id, "")
+        main, edit_col, delete_col = st.columns([7.7, 1, 1])
+        checked = main.checkbox(str(row["title"]), value=completed, key=f"cal_done_{todo_id}")
+        if checked != completed:
+            update_todo(todo_id, status="已完成" if checked else "待处理")
+            rerun_calendar()
+        pill_label, pill_class = status_meta[status]
+        meta_parts = []
+        if start_time:
+            meta_parts.append(f"{start_time}–{end_time or '待定'}")
+        if start_value != end_value:
+            meta_parts.append(f"{start_value}—{end_value}")
+        meta_parts.append(str(row.get("priority") or "普通"))
+        if linked_text:
+            meta_parts.append(f"关联：{linked_text}")
+        main.markdown(
+            f'<span class="status-pill {pill_class}">{pill_label}</span> '
+            f'<span class="todo-meta">{"　·　".join(meta_parts)}</span>',
+            unsafe_allow_html=True,
+        )
+        if str(row.get("notes") or "").strip():
+            main.caption(str(row.get("notes")))
+        with edit_col.popover("编辑", width="stretch"):
+            edit_title = st.text_input("待办事项", value=str(row["title"]), key=f"cal_edit_title_{todo_id}")
+            ed1, ed2 = st.columns(2)
+            edit_start = ed1.date_input("开始日期", value=pd.to_datetime(start_value).date(), key=f"cal_edit_start_{todo_id}")
+            edit_end = ed2.date_input("结束日期", value=pd.to_datetime(end_value).date(), key=f"cal_edit_end_{todo_id}")
+            has_time = st.checkbox("设置时间段", value=bool(start_time), key=f"cal_edit_use_time_{todo_id}")
+            edit_start_time = edit_end_time = ""
+            if has_time:
+                et1, et2 = st.columns(2)
+                edit_start_time = et1.text_input("开始时间", value=start_time or "09:00", key=f"cal_edit_st_{todo_id}")
+                edit_end_time = et2.text_input("结束时间", value=end_time or "10:00", key=f"cal_edit_et_{todo_id}")
+            ef1, ef2 = st.columns(2)
+            current_priority = str(row.get("priority") or "普通")
+            edit_priority = ef1.selectbox("优先级", TODO_PRIORITY_OPTIONS, index=TODO_PRIORITY_OPTIONS.index(current_priority) if current_priority in TODO_PRIORITY_OPTIONS else 0, key=f"cal_edit_pri_{todo_id}")
+            edit_status = ef2.selectbox("状态", TODO_STATUS_OPTIONS, index=TODO_STATUS_OPTIONS.index(status), key=f"cal_edit_status_{todo_id}")
+            current_link = task_label_by_id.get(linked_id, task_labels[0])
+            edit_link = st.selectbox("关联采购任务", task_labels, index=task_labels.index(current_link) if current_link in task_labels else 0, key=f"cal_edit_task_{todo_id}")
+            edit_notes = st.text_area("备注", value=str(row.get("notes") or ""), height=80, key=f"cal_edit_notes_{todo_id}")
+            if st.button("保存修改", type="primary", width="stretch", key=f"cal_edit_save_{todo_id}"):
+                time_ok = not has_time or (validate_time(edit_start_time) and validate_time(edit_end_time) and edit_end_time > edit_start_time)
+                if not edit_title.strip() or edit_end < edit_start:
+                    st.warning("请检查事项名称和日期范围。")
+                elif not time_ok:
+                    st.warning("时间需使用24小时制 HH:mm，且结束时间要晚于开始时间。")
+                else:
+                    update_todo(
+                        todo_id, title=edit_title.strip(), start_date=edit_start.isoformat(), end_date=edit_end.isoformat(),
+                        start_time=edit_start_time if has_time else "", end_time=edit_end_time if has_time else "",
+                        priority=edit_priority, status=edit_status, linked_task_id=task_map[edit_link], notes=edit_notes.strip(),
+                    )
+                    rerun_calendar()
+        if delete_col.button("删除", key=f"cal_delete_{todo_id}", width="stretch"):
+            delete_todo(todo_id)
+            rerun_calendar()
+        st.divider()
+
+    for section_status in ["待处理", "进行中", "异常", "已完成"]:
+        section_rows = selected_rows[selected_rows.apply(row_status, axis=1) == section_status]
+        if section_rows.empty:
+            continue
+        label = "待处理" if section_status == "待处理" else section_status
+        st.markdown(f'<div class="todo-section">{label} · {len(section_rows)}</div>', unsafe_allow_html=True)
+        section_rows = section_rows.sort_values(["start_time", "id"], na_position="last")
+        for _, todo_row in section_rows.iterrows():
+            render_todo_row(todo_row)
 
 
 def page_ai_c() -> None:
