@@ -10,7 +10,7 @@ if not exist "%PYTHON_EXE%" set "PYTHON_EXE=%USERPROFILE%\oa-workbench-venv\Scri
 if not exist "%PYTHON_EXE%" (
   echo.
   echo [提示] 尚未建立采购工作台运行环境。
-  echo 请先双击“安装或修复运行环境.cmd”。
+  echo 请先双击“安装说明.cmd”。
   echo.
   pause
   exit /b 1
